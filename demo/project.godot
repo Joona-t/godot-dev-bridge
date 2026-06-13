@@ -1,0 +1,22 @@
+; godot-dev-bridge demo project.
+; Autoloads are declared directly (instead of enabling the plugin in the editor)
+; so the project boots the bridge from a headless/CLI launch. NOTE: DevBridge is
+; listed BEFORE DemoCommands so the provider can register against it in _ready.
+
+config_version=5
+
+[application]
+
+config/name="godot-dev-bridge demo"
+config/version="0.1.0"
+run/main_scene="res://scenes/main.tscn"
+config/features=PackedStringArray("4.3", "Forward Plus")
+
+[autoload]
+
+DevBridge="*res://addons/dev_bridge/dev_bridge.gd"
+DemoCommands="*res://demo_bridge_commands.gd"
+
+[rendering]
+
+renderer/rendering_method="forward_plus"

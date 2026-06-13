@@ -1,0 +1,538 @@
+#!/usr/bin/env python3
+"""gdbridge — view and drive a running Godot game with no screenshare/mouse.
+
+Talks to the DevBridge autoload (addons/dev_bridge/dev_bridge.gd) over a tiny
+JSON request/response file protocol. Launch once with `start`, then issue
+commands; read the PNGs it writes.
+
+Stdlib only — no `pip install`. Works on macOS / Linux / Windows (only macOS is
+maintainer-tested; Linux/Windows paths are community-tested).
+
+Docs: https://github.com/Joona-t/godot-dev-bridge
+"""
+import argparse
+import ast
+import hashlib
+import json
+import operator
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "0.1.0"
+
+# ── Config / resolution ──────────────────────────────────────────────────────
+
+
+def find_project_root(start=None):
+    """Walk up from `start` (or cwd / $GODOT_DEV_BRIDGE_PROJECT) to the first
+    directory containing project.godot."""
+    if os.environ.get("GODOT_DEV_BRIDGE_PROJECT"):
+        return os.path.abspath(os.environ["GODOT_DEV_BRIDGE_PROJECT"])
+    d = os.path.abspath(start or os.getcwd())
+    while True:
+        if os.path.exists(os.path.join(d, "project.godot")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def load_config(project_root):
+    if not project_root:
+        return {}
+    path = os.path.join(project_root, ".gdbridge.json")
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        sys.exit(f"Bad .gdbridge.json: {e}")
+
+
+def bridge_dir(project_root):
+    if os.environ.get("GODOT_BRIDGE_DIR"):
+        return os.environ["GODOT_BRIDGE_DIR"]
+    key = hashlib.sha1((project_root or "default").encode()).hexdigest()[:8]
+    return os.path.join(tempfile.gettempdir(), "godot_dev_bridge", key)
+
+
+def _godot_candidates():
+    yield os.environ.get("GODOT", "")
+    yield shutil.which("godot") or ""
+    yield shutil.which("godot4") or ""
+    if sys.platform == "darwin":
+        for base in ("/Applications", os.path.expanduser("~/Applications")):
+            yield os.path.join(base, "Godot.app/Contents/MacOS/Godot")
+    elif sys.platform.startswith("linux"):
+        for p in ("/usr/bin/godot", "/usr/local/bin/godot",
+                  os.path.expanduser("~/.local/bin/godot")):
+            yield p
+    elif sys.platform.startswith("win"):
+        for base in (os.environ.get("LOCALAPPDATA", ""),
+                     r"C:\Program Files\Godot", r"C:\Program Files (x86)\Godot"):
+            if base:
+                yield os.path.join(base, "Godot.exe")
+                yield os.path.join(base, "Godot", "Godot.exe")
+
+
+def resolve_godot(cfg, flag):
+    if flag:
+        return flag
+    cfg_godot = cfg.get("godot")
+    if cfg_godot and cfg_godot != "auto":
+        return cfg_godot
+    for c in _godot_candidates():
+        if c and os.path.exists(c):
+            return c
+    sys.exit("Godot binary not found. Pass --godot PATH, set $GODOT, or put it on PATH.")
+
+
+def resolve_scene(cfg, flag, project_root):
+    if flag:
+        return cfg.get("scene_map", {}).get(flag, flag)  # short name or res:// path
+    if os.environ.get("GODOT_DEV_BRIDGE_SCENE"):
+        return os.environ["GODOT_DEV_BRIDGE_SCENE"]
+    if cfg.get("scene"):
+        return cfg["scene"]
+    # Fall back to project.godot's main scene.
+    try:
+        with open(os.path.join(project_root, "project.godot")) as f:
+            for line in f:
+                if line.strip().startswith("run/main_scene"):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except Exception:
+        pass
+    return None
+
+
+# ── Context object ───────────────────────────────────────────────────────────
+
+
+class Ctx:
+    def __init__(self, args):
+        self.root = find_project_root(getattr(args, "project", None))
+        if not self.root:
+            sys.exit("No project.godot found (run inside a Godot project, or pass --project).")
+        self.cfg = load_config(self.root)
+        self.dir = bridge_dir(self.root)
+        self.req = os.path.join(self.dir, "request.json")
+        self.resp = os.path.join(self.dir, "response.json")
+        self.status = os.path.join(self.dir, "status.json")
+        self.pidfile = os.path.join(self.dir, "godot.pid")
+        self.log = os.path.join(self.dir, "godot.log")
+
+    def read(self, path):
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except Exception:
+            return None
+
+    def cur_seq(self):
+        r = self.read(self.req)
+        return int(r["seq"]) if r and "seq" in r else 0
+
+    def send(self, cmd, args=None, shot=None, settle=2, timeout=20.0):
+        if not self.read(self.status):
+            sys.exit("Bridge not running. Run:  gdbridge start")
+        seq = self.cur_seq() + 1
+        payload = {"seq": seq, "cmd": cmd, "args": args or {}}
+        if shot is not None:
+            payload["shot"] = os.path.abspath(shot)
+            payload["settle"] = settle
+        os.makedirs(self.dir, exist_ok=True)
+        tmp = self.req + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(payload, f)
+        os.replace(tmp, self.req)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            resp = self.read(self.resp)
+            if resp and int(resp.get("seq", -1)) == seq:
+                return resp
+            time.sleep(0.04)
+        sys.exit(f"Timed out waiting for response to seq {seq} ({cmd}).")
+
+
+def out(resp):
+    print(json.dumps(resp, indent=2, ensure_ascii=False))
+    if not resp.get("ok", False):
+        sys.exit(1)
+
+
+# ── Lifecycle ────────────────────────────────────────────────────────────────
+
+
+def kill_tracked(ctx, kill_all=False):
+    pid = None
+    try:
+        with open(ctx.pidfile) as f:
+            pid = int(f.read().strip())
+    except Exception:
+        pass
+    if pid:
+        try:
+            if sys.platform.startswith("win"):
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
+            else:
+                os.kill(pid, 15)
+                time.sleep(0.3)
+                os.kill(pid, 9)
+        except (ProcessLookupError, OSError):
+            pass
+    if kill_all and not sys.platform.startswith("win"):
+        subprocess.run(["pkill", "-f", "Godot"], capture_output=True)
+
+
+def cmd_start(ctx, a):
+    kill_tracked(ctx, kill_all=a.kill_all)
+    time.sleep(0.4)
+    os.makedirs(ctx.dir, exist_ok=True)
+    for p in (ctx.req, ctx.resp, ctx.status):
+        try:
+            os.remove(p)
+        except FileNotFoundError:
+            pass
+    godot = resolve_godot(ctx.cfg, a.godot)
+    scene = resolve_scene(ctx.cfg, a.scene, ctx.root)
+
+    # macOS App Nap would suspend the parked background window.
+    if sys.platform == "darwin":
+        subprocess.run(["defaults", "write", "org.godotengine.Godot",
+                        "NSAppSleepDisabled", "-bool", "YES"], capture_output=True)
+
+    env = dict(os.environ)
+    env["GODOT_DEV_BRIDGE"] = "1"
+    env["GODOT_BRIDGE_DIR"] = ctx.dir
+    if a.res:
+        env["GODOT_BRIDGE_WIN"] = a.res
+    if a.no_park:
+        env["GODOT_BRIDGE_NO_PARK"] = "1"
+
+    # ALWAYS windowed — `--headless` disables rendering, which breaks capture.
+    argv = [godot, "--path", ctx.root]
+    if scene:
+        argv.append(scene)
+    with open(ctx.log, "w") as logf:
+        proc = subprocess.Popen(argv, stdout=logf, stderr=subprocess.STDOUT,
+                                env=env, start_new_session=True)
+    with open(ctx.pidfile, "w") as f:
+        f.write(str(proc.pid))
+    print(f"Launching Godot ({scene or 'main scene'}) … log: {ctx.log}")
+
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        st = ctx.read(ctx.status)
+        if st and st.get("alive"):
+            print(f"Bridge online: pid={st.get('pid')} godot={st.get('godot')} dir={ctx.dir}")
+            return
+        time.sleep(0.25)
+    sys.exit(f"Bridge did not come online in time. Check {ctx.log}.")
+
+
+def cmd_stop(ctx, a):
+    if ctx.read(ctx.status):
+        try:
+            ctx.send("quit", timeout=4)
+        except SystemExit:
+            pass
+    kill_tracked(ctx, kill_all=a.kill_all)
+    for p in (ctx.req, ctx.resp, ctx.status, ctx.pidfile):
+        try:
+            os.remove(p)
+        except FileNotFoundError:
+            pass
+    print("Stopped.")
+
+
+# ── Generic verbs ────────────────────────────────────────────────────────────
+
+
+def _shot_arg(a, default=None):
+    if getattr(a, "shot", None):
+        return a.shot
+    return default
+
+
+def cmd_ping(ctx, a):
+    out(ctx.send("ping"))
+
+
+def cmd_commands(ctx, a):
+    out(ctx.send("commands"))
+
+
+def cmd_reload(ctx, a):
+    out(ctx.send("reload", timeout=20))
+
+
+def cmd_shot(ctx, a):
+    path = a.path or os.path.join(ctx.dir, "frame.png")
+    resp = ctx.send("shot", shot=path, settle=a.settle, timeout=30)
+    print(os.path.abspath(path))
+    if not resp.get("ok"):
+        out(resp)
+
+
+def cmd_tree(ctx, a):
+    out(ctx.send("tree", {"depth": a.depth}))
+
+
+def cmd_node(ctx, a):
+    out(ctx.send("node", {"path": a.path}))
+
+
+def cmd_key(ctx, a):
+    out(ctx.send("key", {"code": a.code, "up": a.up}))
+
+
+def cmd_action(ctx, a):
+    out(ctx.send("action", {"name": a.name, "up": a.up}))
+
+
+def cmd_click(ctx, a):
+    out(ctx.send("click", {"x": a.x, "y": a.y}, shot=_shot_arg(a)))
+
+
+def cmd_eval(ctx, a):
+    out(ctx.send("eval", {"code": a.code}, shot=_shot_arg(a)))
+
+
+def cmd_scene(ctx, a):
+    path = ctx.cfg.get("scene_map", {}).get(a.path, a.path)
+    out(ctx.send("scene", {"path": path}, timeout=20))
+
+
+def _coerce(v):
+    for cast in (int, float):
+        try:
+            return cast(v)
+        except ValueError:
+            pass
+    if v.lower() in ("true", "false"):
+        return v.lower() == "true"
+    return v
+
+
+def cmd_call(ctx, a):
+    args = {}
+    for pair in a.kv:
+        if "=" not in pair:
+            sys.exit(f"call args must be key=value (got '{pair}')")
+        k, v = pair.split("=", 1)
+        args[k] = _coerce(v)
+    out(ctx.send(a.name, args, shot=_shot_arg(a), settle=a.settle, timeout=a.timeout))
+
+
+# ── .gdbridge.json aliases → typed subcommands ───────────────────────────────
+
+
+def _parse_argspec(spec):
+    """'name:type[=default][?]' -> (name, type, default, optional)."""
+    optional = spec.endswith("?")
+    spec = spec.rstrip("?")
+    default = None
+    has_default = "=" in spec
+    if has_default:
+        spec, default = spec.split("=", 1)
+    name, _, typ = spec.partition(":")
+    typ = typ or "str"
+    if has_default:
+        default = {"int": int, "float": float, "bool": lambda x: x == "true"}.get(typ, str)(default)
+    return name, typ, default, (optional or has_default)
+
+
+def _cast(typ, value):
+    if typ == "int":
+        return int(value)
+    if typ == "float":
+        return float(value)
+    if typ == "bool":
+        return str(value).lower() == "true"
+    return value
+
+
+def make_alias_handler(name, spec):
+    arg_specs = [_parse_argspec(s) for s in spec.get("args", [])]
+    flags = spec.get("flags", {})
+
+    def handler(ctx, a):
+        args = {}
+        for an, typ, default, optional in arg_specs:
+            val = getattr(a, an, None)
+            if val is None:
+                if optional:
+                    continue
+                sys.exit(f"{name}: missing required arg '{an}'")
+            args[an] = _cast(typ, val)
+        for flag, fspec in flags.items():
+            dest = flag.lstrip("-").replace("-", "_")
+            val = getattr(a, dest, None)
+            if val is None:
+                continue
+            # "z:float" -> single arg ; "x:int,y:int" -> two values
+            parts = fspec.split(",")
+            vals = val if isinstance(val, list) else [val]
+            for (pp, vv) in zip(parts, vals):
+                pn, _, pt = pp.partition(":")
+                args[pn] = _cast(pt or "str", vv)
+        cmd = spec.get("cmd", name)
+        shot = _shot_arg(a, os.path.join(ctx.dir, "frame.png") if spec.get("shot") else None)
+        timeout = _alias_timeout(spec.get("timeout"), args)
+        out(ctx.send(cmd, args, shot=shot, settle=getattr(a, "settle", 2), timeout=timeout))
+
+    return handler
+
+
+_SAFE_OPS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.Div: operator.truediv, ast.USub: operator.neg, ast.UAdd: operator.pos,
+}
+
+
+def _safe_arith(node, names):
+    """Evaluate a numeric expression over `names` allowing only +,-,*,/ and
+    parens — no calls, attributes, or builtins. (timeout expr from config.)"""
+    if isinstance(node, ast.Expression):
+        return _safe_arith(node.body, names)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in names and isinstance(names[node.id], (int, float)):
+            return names[node.id]
+        raise ValueError(f"unknown name {node.id!r}")
+    if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_OPS:
+        return _SAFE_OPS[type(node.op)](_safe_arith(node.left, names), _safe_arith(node.right, names))
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_OPS:
+        return _SAFE_OPS[type(node.op)](_safe_arith(node.operand, names))
+    raise ValueError("disallowed expression")
+
+
+def _alias_timeout(expr, args, default=20.0):
+    if not expr:
+        return default
+    try:
+        return float(_safe_arith(ast.parse(expr, mode="eval"), dict(args)))
+    except Exception:
+        return default
+
+
+def add_alias_subparser(sub, name, spec, common):
+    p = sub.add_parser(name, parents=[common], help=spec.get("help", f"alias → {spec.get('cmd', name)}"))
+    for argspec in spec.get("args", []):
+        an, typ, default, optional = _parse_argspec(argspec)
+        if optional:
+            p.add_argument(an, nargs="?", default=None)
+        else:
+            p.add_argument(an)
+    for flag, fspec in spec.get("flags", {}).items():
+        nvals = len(fspec.split(","))
+        p.add_argument(flag, nargs=(nvals if nvals > 1 else None), default=None,
+                       metavar=tuple(s.split(":")[0].upper() for s in fspec.split(",")) if nvals > 1 else None)
+    p.set_defaults(func=make_alias_handler(name, spec))
+
+
+# ── argparse wiring ──────────────────────────────────────────────────────────
+
+
+def build_parser(cfg):
+    p = argparse.ArgumentParser(prog="gdbridge", description=__doc__)
+    p.add_argument("--version", action="version", version=f"gdbridge {VERSION}")
+    p.add_argument("--project", help="project root (default: walk up to project.godot)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    # shared shot flags for capture-capable commands
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("-s", "--shot", metavar="PATH", help="also render a frame to PATH")
+    common.add_argument("--settle", type=int, default=2, help="frames to wait before capture")
+
+    s = sub.add_parser("start", help="kill old Godot, launch the game with the bridge")
+    s.add_argument("--scene", help="scene to boot (res:// path or a scene_map short name)")
+    s.add_argument("--res", help="render size, e.g. 1280x800")
+    s.add_argument("--no-park", dest="no_park", action="store_true", help="don't move/resize the window")
+    s.add_argument("--godot", help="path to the Godot binary")
+    s.add_argument("--kill-all", dest="kill_all", action="store_true", help="also pkill any other Godot")
+    s.set_defaults(func=cmd_start)
+
+    st = sub.add_parser("stop", help="quit the game and clean up")
+    st.add_argument("--kill-all", dest="kill_all", action="store_true")
+    st.set_defaults(func=cmd_stop)
+
+    sub.add_parser("ping", help="health check").set_defaults(func=cmd_ping)
+    sub.add_parser("commands", help="list built-in + registered commands").set_defaults(func=cmd_commands)
+    sub.add_parser("reload", help="reload the current scene").set_defaults(func=cmd_reload)
+
+    sh = sub.add_parser("shot", help="render the current frame to PNG (prints the path)")
+    sh.add_argument("path", nargs="?", help="output PNG (default <dir>/frame.png)")
+    sh.add_argument("--settle", type=int, default=2)
+    sh.set_defaults(func=cmd_shot)
+
+    tr = sub.add_parser("tree", help="dump the current scene tree")
+    tr.add_argument("--depth", type=int, default=3)
+    tr.set_defaults(func=cmd_tree)
+
+    nd = sub.add_parser("node", help="dump a node's script properties")
+    nd.add_argument("path")
+    nd.set_defaults(func=cmd_node)
+
+    ky = sub.add_parser("key", help="inject a key event")
+    ky.add_argument("code", type=int, help="keycode (Godot Key enum value)")
+    ky.add_argument("--up", action="store_true", help="release instead of press")
+    ky.set_defaults(func=cmd_key)
+
+    ac = sub.add_parser("action", help="inject an input action")
+    ac.add_argument("name")
+    ac.add_argument("--up", action="store_true")
+    ac.set_defaults(func=cmd_action)
+
+    cl = sub.add_parser("click", parents=[common], help="inject a left click at screen x,y")
+    cl.add_argument("x", type=float)
+    cl.add_argument("y", type=float)
+    cl.set_defaults(func=cmd_click)
+
+    ev = sub.add_parser("eval", parents=[common], help="run GDScript (REPL escape hatch)")
+    ev.add_argument("code")
+    ev.set_defaults(func=cmd_eval)
+
+    sc = sub.add_parser("scene", help="change scene (res:// path or scene_map short name)")
+    sc.add_argument("path")
+    sc.set_defaults(func=cmd_scene)
+
+    ca = sub.add_parser("call", parents=[common], help="call any registered command: call NAME k=v ...")
+    ca.add_argument("name")
+    ca.add_argument("kv", nargs="*", help="key=value args")
+    ca.add_argument("--timeout", type=float, default=20.0)
+    ca.set_defaults(func=cmd_call)
+
+    # Project-declared friendly aliases.
+    for name, spec in (cfg.get("aliases") or {}).items():
+        try:
+            add_alias_subparser(sub, name, spec, common)
+        except argparse.ArgumentError:
+            pass  # alias name collides with a built-in verb; built-in wins
+
+    return p
+
+
+def main():
+    # Pre-resolve config so aliases can be added to the parser.
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--project")
+    known, _ = pre.parse_known_args()
+    root = find_project_root(known.project)
+    cfg = load_config(root) if root else {}
+
+    parser = build_parser(cfg)
+    a = parser.parse_args()
+    ctx = Ctx(a)
+    a.func(ctx, a)
+
+
+if __name__ == "__main__":
+    main()

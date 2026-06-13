@@ -1,0 +1,16 @@
+{
+  "godot": "auto",
+  "scene": "res://scenes/main.tscn",
+  "scene_map": {
+    "main": "res://scenes/main.tscn",
+    "other": "res://scenes/other.tscn"
+  },
+  "aliases": {
+    "spin": {
+      "cmd": "spin",
+      "args": ["deg:float=45"],
+      "shot": true,
+      "help": "rotate the demo cube by deg degrees, then capture a frame"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+# Asset Library ships a `git archive` of the repo. Export-ignore everything
+# except the addon itself (and the LICENSE) so the downloaded zip is just the
+# `addons/dev_bridge/` folder users drop into their project.
+* text=auto eol=lf
+
+/cli            export-ignore
+/demo           export-ignore
+/docs           export-ignore
+/integrations   export-ignore
+/README.md      export-ignore
+/CHANGELOG.md   export-ignore
+/AGENTS.md      export-ignore
+/.gitignore     export-ignore
+/.gitattributes export-ignore
