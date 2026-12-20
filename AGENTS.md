@@ -2,7 +2,7 @@
 
 This tool exists so a coding agent can **change Godot code, render a frame, and look
 at it** — closing the see-it loop without screenshare or mouse control. This file is
-the contract for any agent (Claude Code, Cursor, Aider, a custom harness, …).
+the contract for any agent (AI CLIs, Cursor, Aider, a custom harness, …).
 
 ## The loop
 

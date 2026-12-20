@@ -96,7 +96,7 @@ Then `gdbridge call spawn n=5`, or give it friendly ergonomics with a
 
 `gdbridge` is designed to be driven by coding agents. See [AGENTS.md](AGENTS.md) for
 the agent contract, and [`integrations/claude-code/`](integrations/claude-code/) for a
-ready-made Claude Code skill.
+ready-made AI skill.
 
 ## Try the demo
 
