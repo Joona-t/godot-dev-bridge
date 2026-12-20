@@ -122,4 +122,4 @@ vsync-decouple mitigate this (a `SubViewport` capture path is planned for v1.1).
 
 ## License
 
-MIT © Joona Tyrninoksa. Contributions welcome.
+MITNC-1.0 © Joona Tyrninoksa. Contributions welcome.
